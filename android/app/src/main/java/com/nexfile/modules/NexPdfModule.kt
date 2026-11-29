@@ -52,6 +52,9 @@ class NexPdfModule(private val reactContext: ReactApplicationContext) :
         try {
             val intent = Intent(activity, com.nexfile.DocumentScannerActivity::class.java).apply {
                 putExtra("mode", options?.getString("mode") ?: "batch")
+                if (options?.hasKey("targetDirectory") == true) {
+                    putExtra("targetDirectory", options.getString("targetDirectory"))
+                }
             }
             activity.startActivityForResult(intent, REQUEST_BATCH_SCANNER)
         } catch (e: Exception) {
@@ -106,8 +109,11 @@ class NexPdfModule(private val reactContext: ReactApplicationContext) :
             cameraPromise = null
 
             if (resultCode == Activity.RESULT_OK && data != null) {
+                val savedPdf = data.getStringExtra("saved_pdf_path")
                 val paths = data.getStringArrayListExtra("scanned_images")
-                if (paths != null && paths.isNotEmpty()) {
+                if (savedPdf != null) {
+                    promise?.resolve(savedPdf)
+                } else if (paths != null && paths.isNotEmpty()) {
                     promise?.resolve(paths[0])
                 } else {
                     promise?.resolve(null)
@@ -123,9 +129,12 @@ class NexPdfModule(private val reactContext: ReactApplicationContext) :
             batchScanPromise = null
 
             if (resultCode == Activity.RESULT_OK && data != null) {
+                val savedPdf = data.getStringExtra("saved_pdf_path")
                 val paths = data.getStringArrayListExtra("scanned_images")
                 val array = com.facebook.react.bridge.Arguments.createArray()
-                if (paths != null) {
+                if (savedPdf != null) {
+                    array.pushString(savedPdf)
+                } else if (paths != null) {
                     for (p in paths) {
                         array.pushString(p)
                     }

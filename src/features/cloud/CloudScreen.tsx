@@ -58,7 +58,6 @@ import { ScanningMode } from '../../types/pdf';
 import { fileService } from '../../services/filesystem/fileService';
 import { pdfService } from '../../services/pdf/pdfService';
 import { usePdfStore } from '../../app/store/usePdfStore';
-import { PdfScannerModal } from '../pdf-studio/PdfScannerModal';
 import { SignatureModal } from '../../components/dialogs/SignatureModal';
 
 const GOOGLE_DRIVE_ROOT = '/storage/emulated/0/google drive files';
@@ -80,11 +79,6 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const [showSearchBar, setShowSearchBar] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [activeCategory, setActiveCategory] = useState<CategoryFilter>('all');
-
-  // Scanner Modal
-  const [scannerVisible, setScannerVisible] = useState(false);
-  const [scannerInitialMode, setScannerInitialMode] = useState<ScanningMode>('document');
-  const [scannerInitialAction, setScannerInitialAction] = useState<'camera' | 'gallery'>('camera');
 
   // Create Folder Modal
   const [createFolderVisible, setCreateFolderVisible] = useState(false);
@@ -158,10 +152,6 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
           setSearchQuery('');
           return true;
         }
-        if (scannerVisible) {
-          setScannerVisible(false);
-          return true;
-        }
         if (createFolderVisible) {
           setCreateFolderVisible(false);
           return true;
@@ -204,7 +194,6 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
       return () => sub.remove();
     }, [
       showSearchBar,
-      scannerVisible,
       createFolderVisible,
       actionItem,
       watermarkModalVisible,
@@ -241,12 +230,20 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     }
   };
 
-  // Launch In-App Scanner with specific mode
-  const openScannerWithMode = (mode: ScanningMode, action: 'camera' | 'gallery' = 'camera') => {
-    usePdfStore.getState().clearScanner();
-    setScannerInitialMode(mode);
-    setScannerInitialAction(action);
-    setScannerVisible(true);
+  // Launch Native OKEN Document Scanner directly
+  const handleScanDocument = async (mode: string = 'doc') => {
+    try {
+      const results = await pdfService.launchBatchScanner({
+        mode: (mode === 'idcard' ? 'idcard' : mode === 'book' ? 'book' : mode === 'qrcode' ? 'qrcode' : 'doc') as any,
+        targetDirectory: currentPath,
+      });
+      if (results && results.length > 0) {
+        await loadDirectory(currentPath);
+        ToastAndroid.show('PDF saved to Google Drive', ToastAndroid.SHORT);
+      }
+    } catch (e: any) {
+      console.warn('Scan launch failed:', e);
+    }
   };
 
   // Create Folder
@@ -508,151 +505,8 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
         </View>
       )}
 
-      {/* 3. OKEN Quick Action Grid (Top Feature Hub) */}
-      <View style={[styles.quickActionsContainer, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.quickActionsScroll}>
-          {/* Doc Scan */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => openScannerWithMode('document')}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: `${colors.primary}18` }]}>
-              <Camera size={22} color={colors.primary} />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>Doc Scan</Text>
-          </TouchableOpacity>
-
-          {/* ID Card */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => openScannerWithMode('idcard')}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#4CAF5018' }]}>
-              <CreditCard size={22} color="#4CAF50" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>ID Card</Text>
-          </TouchableOpacity>
-
-          {/* Book Scan */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => openScannerWithMode('book')}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#FF980018' }]}>
-              <BookOpen size={22} color="#FF9800" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>Book Scan</Text>
-          </TouchableOpacity>
-
-          {/* Import Gallery */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => openScannerWithMode('document', 'gallery')}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#9C27B018' }]}>
-              <ImageIcon size={22} color="#9C27B0" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>Gallery</Text>
-          </TouchableOpacity>
-
-          {/* QR / Barcode */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => openScannerWithMode('qrcode')}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#00BCD418' }]}>
-              <QrCode size={22} color="#00BCD4" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>QR/Barcode</Text>
-          </TouchableOpacity>
-
-          {/* E-Signature */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => {
-              const pdfs = files.filter((f) => !f.isDirectory && f.name.toLowerCase().endsWith('.pdf'));
-              if (pdfs.length > 0) {
-                setSignatureTarget(pdfs[0]);
-                setSignatureModalVisible(true);
-              } else {
-                ToastAndroid.show('Scan or add a PDF first to apply signature', ToastAndroid.SHORT);
-              }
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#E91E6318' }]}>
-              <PenTool size={22} color="#E91E63" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>E-Sign</Text>
-          </TouchableOpacity>
-
-          {/* Watermark */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => {
-              const pdfs = files.filter((f) => !f.isDirectory && f.name.toLowerCase().endsWith('.pdf'));
-              if (pdfs.length > 0) {
-                setWatermarkTarget(pdfs[0]);
-                setWatermarkModalVisible(true);
-              } else {
-                ToastAndroid.show('Scan or add a PDF first to add watermark', ToastAndroid.SHORT);
-              }
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#3F51B518' }]}>
-              <Tag size={22} color="#3F51B5" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>Watermark</Text>
-          </TouchableOpacity>
-
-          {/* Merge PDFs */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => {
-              const pdfs = files.filter((f) => !f.isDirectory && f.name.toLowerCase().endsWith('.pdf'));
-              if (pdfs.length >= 2) {
-                setSelectedMergePdfPaths([pdfs[0].path, pdfs[1].path]);
-                setMergedPdfName('Merged_Document');
-                setMergeModalVisible(true);
-              } else {
-                ToastAndroid.show('Scan at least 2 PDFs to merge', ToastAndroid.SHORT);
-              }
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#79554818' }]}>
-              <Layers size={22} color="#795548" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>Merge PDF</Text>
-          </TouchableOpacity>
-
-          {/* OCR Extract */}
-          <TouchableOpacity
-            style={styles.actionPill}
-            onPress={() => {
-              const pdfs = files.filter((f) => !f.isDirectory && f.name.toLowerCase().endsWith('.pdf'));
-              if (pdfs.length > 0) {
-                handleLaunchOcr(pdfs[0]);
-              } else {
-                ToastAndroid.show('Scan a document to extract OCR text', ToastAndroid.SHORT);
-              }
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.actionIconCircle, { backgroundColor: '#607D8B18' }]}>
-              <Type size={22} color="#607D8B" />
-            </View>
-            <Text style={[typography.labelSmall, { color: colors.text, marginTop: 4 }]}>OCR Text</Text>
-          </TouchableOpacity>
-        </ScrollView>
-
-        {/* 4. Filter Chips */}
+      {/* 3. Filter Chips */}
+      <View style={[styles.filterChipsContainer, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChipsRow}>
           {[
             { id: 'all', label: `All (${files.length})` },
@@ -849,7 +703,7 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
               </Text>
               <TouchableOpacity
                 style={[styles.emptyScanBtn, { backgroundColor: colors.primary }]}
-                onPress={() => openScannerWithMode('document')}
+                onPress={() => handleScanDocument('doc')}
               >
                 <Camera size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
                 <Text style={[typography.labelMedium, { color: '#FFFFFF', fontWeight: '700' }]}>
@@ -864,27 +718,14 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
       {/* 6. Radiant Floating Action Button (FAB) at Bottom-Right */}
       <TouchableOpacity
         style={[styles.fab, { backgroundColor: colors.primary }]}
-        onPress={() => openScannerWithMode('document')}
+        onPress={() => handleScanDocument('doc')}
         activeOpacity={0.85}
       >
         <Camera size={26} color="#FFFFFF" strokeWidth={2.4} />
         <Text style={styles.fabLabel}>Scan</Text>
       </TouchableOpacity>
 
-      {/* 7. PDF Scanner Modal */}
-      <PdfScannerModal
-        visible={scannerVisible}
-        onClose={() => setScannerVisible(false)}
-        onSaveSuccess={(savedPath) => {
-          loadDirectory(currentPath);
-          ToastAndroid.show(`Document saved to Google Drive`, ToastAndroid.SHORT);
-        }}
-        targetDirectory={currentPath}
-        initialMode={scannerInitialMode}
-        initialAction={scannerInitialAction}
-      />
-
-      {/* 8. 3-Dots Item Action Sheet (OKEN Context Menu) */}
+      {/* 7. 3-Dots Item Action Sheet (OKEN Context Menu) */}
       {actionItem && (
         <Modal visible={Boolean(actionItem)} transparent animationType="fade" onRequestClose={() => setActionItem(null)}>
           <TouchableOpacity
@@ -1524,30 +1365,13 @@ const styles = StyleSheet.create({
     height: '100%',
     paddingVertical: 0,
   },
-  quickActionsContainer: {
+  filterChipsContainer: {
     borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingVertical: spacing.sm,
-  },
-  quickActionsScroll: {
-    paddingHorizontal: spacing.base,
-    gap: spacing.base,
-    alignItems: 'center',
-  },
-  actionPill: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 68,
-  },
-  actionIconCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    justifyContent: 'center',
-    alignItems: 'center',
+    paddingVertical: spacing.xs,
   },
   filterChipsRow: {
     paddingHorizontal: spacing.base,
-    paddingTop: spacing.sm,
+    paddingVertical: spacing.xs,
     gap: spacing.xs,
   },
   filterChip: {
