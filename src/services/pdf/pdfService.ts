@@ -15,6 +15,50 @@ class PdfService {
     return Platform.OS === 'android' && Boolean(NexPdf);
   }
 
+  /**
+   * Scan document(s) with custom high-precision native camera scanner and save as PDF
+   */
+  async scanDocumentToPdf(
+    targetDirectory: string = '/storage/emulated/0/google drive files'
+  ): Promise<string | null> {
+    if (this.isNativeAvailable() && NexPdf.launchBatchScanner) {
+      try {
+        const results = await NexPdf.launchBatchScanner({
+          mode: 'doc',
+          targetDirectory,
+        });
+        return results && results.length > 0 ? results[0] : null;
+      } catch (e) {
+        console.warn('Native scanDocumentToPdf failed:', e);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ID Card Scanning with custom native scanner:
+   * Scans Front + Back, automatically generates 3-Page PDF:
+   * - Page 1: Both Front and Back together on single A4 sheet!
+   * - Page 2: Front alone full page!
+   * - Page 3: Back alone full page!
+   */
+  async scanIdCardTo3PagePdf(
+    targetDirectory: string = '/storage/emulated/0/google drive files'
+  ): Promise<string | null> {
+    if (this.isNativeAvailable() && NexPdf.launchBatchScanner) {
+      try {
+        const results = await NexPdf.launchBatchScanner({
+          mode: 'idcard',
+          targetDirectory,
+        });
+        return results && results.length > 0 ? results[0] : null;
+      } catch (e) {
+        console.warn('Native scanIdCardTo3PagePdf failed:', e);
+      }
+    }
+    return null;
+  }
+
   async launchCameraScan(): Promise<string | null> {
     if (this.isNativeAvailable() && NexPdf.launchCameraScan) {
       try {
@@ -26,17 +70,19 @@ class PdfService {
     return null;
   }
 
-  async launchBatchScanner(options?: { mode?: 'batch' | 'single' | 'idcard' }): Promise<string[]> {
+  async launchBatchScanner(options?: {
+    mode?: 'batch' | 'single' | 'idcard' | 'book' | 'doc' | 'qrcode' | 'totext';
+    targetDirectory?: string;
+  }): Promise<string[]> {
     if (this.isNativeAvailable() && NexPdf.launchBatchScanner) {
       try {
-        const results = await NexPdf.launchBatchScanner(options || { mode: 'batch' });
+        const results = await NexPdf.launchBatchScanner(options || { mode: 'doc' });
         return Array.isArray(results) ? results : [];
       } catch (e) {
-        console.warn('Native launchBatchScanner failed, fallback to launchCameraScan:', e);
+        console.warn('Native launchBatchScanner failed:', e);
       }
     }
-    const single = await this.launchCameraScan();
-    return single ? [single] : [];
+    return [];
   }
 
   async pickImageScan(): Promise<string | null> {

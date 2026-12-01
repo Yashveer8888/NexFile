@@ -230,7 +230,7 @@ export const CloudScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     }
   };
 
-  // Launch Native OKEN Document Scanner directly
+  // Launch Document Scanner using fast OpenCV camera scanner
   const handleScanDocument = async (mode: string = 'doc') => {
     try {
       const results = await pdfService.launchBatchScanner({

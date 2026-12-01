@@ -36,6 +36,20 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point as CvPoint
+import org.opencv.core.Size as CvSize
+import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -80,6 +94,7 @@ class DocumentScannerActivity : AppCompatActivity() {
     private lateinit var qrTorchLabel: TextView
     private var isTorchOn = false
     private var qrLaserAnimator: ValueAnimator? = null
+    private var isQrResultDialogShowing = false
 
     // ID Card Sub Mode Views
     private lateinit var singleSideBox: FrameLayout
@@ -158,6 +173,16 @@ class DocumentScannerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        try {
+            if (OpenCVLoader.initLocal()) {
+                android.util.Log.i("DocumentScanner", "OpenCV initialized successfully!")
+            } else {
+                android.util.Log.e("DocumentScanner", "OpenCV initLocal returned false")
+            }
+        } catch (e: Throwable) {
+            android.util.Log.e("DocumentScanner", "OpenCV init error: ${e.message}")
+        }
 
         val passedMode = intent.getStringExtra("mode") ?: "doc"
         scanMode = when (passedMode) {
@@ -1407,7 +1432,7 @@ class DocumentScannerActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // ROBUST HIGH-PRECISION CORNER DETECTION ALGORITHM
+    // ROBUST HIGH-PRECISION CORNER DETECTION & SMART SCANNING
     // =========================================================================
     private fun analyzeFrameForDocument(imageProxy: ImageProxy) {
         try {
@@ -1418,254 +1443,152 @@ class DocumentScannerActivity : AppCompatActivity() {
             }
             lastAnalysisTimestamp = now
 
+            if (scanMode == "qrcode") {
+                val mediaImage = imageProxy.image
+                if (mediaImage != null && !isQrResultDialogShowing) {
+                    val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                    val scanner = BarcodeScanning.getClient()
+                    scanner.process(inputImage)
+                        .addOnSuccessListener { barcodes ->
+                            if (barcodes.isNotEmpty() && !isQrResultDialogShowing) {
+                                val first = barcodes[0]
+                                val rawValue = first.rawValue ?: first.displayValue ?: ""
+                                if (rawValue.isNotEmpty()) {
+                                    isQrResultDialogShowing = true
+                                    runOnUiThread {
+                                        showQrResultDialog(rawValue)
+                                    }
+                                }
+                            }
+                        }
+                        .addOnCompleteListener {
+                            imageProxy.close()
+                        }
+                    return
+                }
+                imageProxy.close()
+                return
+            }
+
             val plane = imageProxy.planes[0]
             val buffer = plane.buffer
             val width = imageProxy.width
             val height = imageProxy.height
             val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride
 
-            val gw = 120
-            val gh = 160
-            val stepX = width / gw
-            val stepY = height / gh
-
-            val luma = IntArray(gw * gh)
-            var totalLuma = 0L
-
-            for (gy in 0 until gh) {
-                val sy = (gy * stepY).coerceAtMost(height - 1)
-                val rowOffset = sy * rowStride
-                for (gx in 0 until gw) {
-                    val sx = (gx * stepX).coerceAtMost(width - 1)
-                    val offset = rowOffset + sx * pixelStride
-                    val yVal = buffer.get(offset).toInt() and 0xFF
-                    luma[gy * gw + gx] = yVal
-                    totalLuma += yVal
+            val yMat = Mat(height, width, CvType.CV_8UC1)
+            if (rowStride == width) {
+                val bytes = ByteArray(width * height)
+                buffer.get(bytes)
+                yMat.put(0, 0, bytes)
+            } else {
+                val row = ByteArray(width)
+                for (r in 0 until height) {
+                    buffer.position(r * rowStride)
+                    buffer.get(row, 0, width)
+                    yMat.put(r, 0, row)
                 }
             }
 
-            // 1. Compute 2D Integral Image for Adaptive Thresholding (O(1) local mean)
-            val integral = LongArray((gw + 1) * (gh + 1))
-            for (gy in 0 until gh) {
-                var rowSum = 0L
-                for (gx in 0 until gw) {
-                    rowSum += luma[gy * gw + gx]
-                    integral[(gy + 1) * (gw + 1) + (gx + 1)] = integral[gy * (gw + 1) + (gx + 1)] + rowSum
-                }
+            val rot = imageProxy.imageInfo.rotationDegrees
+            val rotatedMat = Mat()
+            when (rot) {
+                90 -> Core.rotate(yMat, rotatedMat, Core.ROTATE_90_CLOCKWISE)
+                180 -> Core.rotate(yMat, rotatedMat, Core.ROTATE_180)
+                270 -> Core.rotate(yMat, rotatedMat, Core.ROTATE_90_COUNTERCLOCKWISE)
+                else -> yMat.copyTo(rotatedMat)
             }
+            yMat.release()
 
-            // Helper to query box mean
-            val radius = 12
-            fun getLocalMean(x: Int, y: Int): Int {
-                val x1 = (x - radius).coerceAtLeast(0)
-                val y1 = (y - radius).coerceAtLeast(0)
-                val x2 = (x + radius).coerceAtMost(gw - 1)
-                val y2 = (y + radius).coerceAtMost(gh - 1)
-                val count = (x2 - x1 + 1) * (y2 - y1 + 1)
-                val sum = integral[(y2 + 1) * (gw + 1) + (x2 + 1)] -
-                          integral[y1 * (gw + 1) + (x2 + 1)] -
-                          integral[(y2 + 1) * (gw + 1) + x1] +
-                          integral[y1 * (gw + 1) + x1]
-                return (sum / count).toInt()
-            }
+            val rotW = rotatedMat.cols().toFloat()
+            val rotH = rotatedMat.rows().toFloat()
+            val detectedCvCorners = detectDocumentCornersWithOpenCV(rotatedMat)
+            rotatedMat.release()
 
-            // 2. Binary segmentation combining Adaptive Local Contrast & Sobel Gradient
-            val mask = BooleanArray(gw * gh)
-            var docCount = 0
-            var sumX = 0L
-            var sumY = 0L
-
-            val mX = gw / 18
-            val mY = gh / 18
-
-            for (gy in mY until gh - mY) {
-                val gyOffset = gy * gw
-                for (gx in mX until gw - mX) {
-                    val idx = gyOffset + gx
-                    val v = luma[idx]
-                    val localAvg = getLocalMean(gx, gy)
-
-                    // Sobel edge
-                    val dx = Math.abs(luma[idx + 1] - luma[idx - 1])
-                    val dy = Math.abs(luma[idx + gw] - luma[idx - gw])
-                    val grad = dx + dy
-
-                    // Document is brighter than local background OR carries high edge gradient
-                    val isPaper = (v > localAvg + 6) || (grad > 26 && v > 90)
-                    if (isPaper) {
-                        mask[idx] = true
-                        docCount++
-                        sumX += gx
-                        sumY += gy
-                    }
-                }
-            }
-
-            val minNeeded = (gw * gh) * 0.16
-            val maxAllowed = (gw * gh) * 0.90
             val viewW = previewView.width.toFloat()
             val viewH = previewView.height.toFloat()
 
-            if (docCount in minNeeded.toInt()..maxAllowed.toInt() && viewW > 0f && viewH > 0f) {
-                val cx = (sumX / docCount).toInt()
-                val cy = (sumY / docCount).toInt()
+            if (detectedCvCorners != null && detectedCvCorners.size == 4 && viewW > 0f && viewH > 0f) {
+                val scale = Math.max(viewW / rotW, viewH / rotH)
+                val scaledW = rotW * scale
+                val scaledH = rotH * scale
+                val offsetX = (viewW - scaledW) / 2f
+                val offsetY = (viewH - scaledH) / 2f
 
-                // 3. Find true 4 corners via maximum distance from centroid in 4 quadrants
-                var maxDistTL = -1.0; var tlX = 0; var tlY = 0
-                var maxDistTR = -1.0; var trX = 0; var trY = 0
-                var maxDistBR = -1.0; var brX = 0; var brY = 0
-                var maxDistBL = -1.0; var blX = 0; var blY = 0
+                val finalTL = CornerPoint(offsetX + detectedCvCorners[0].x.toFloat() * scale, offsetY + detectedCvCorners[0].y.toFloat() * scale)
+                val finalTR = CornerPoint(offsetX + detectedCvCorners[1].x.toFloat() * scale, offsetY + detectedCvCorners[1].y.toFloat() * scale)
+                val finalBR = CornerPoint(offsetX + detectedCvCorners[2].x.toFloat() * scale, offsetY + detectedCvCorners[2].y.toFloat() * scale)
+                val finalBL = CornerPoint(offsetX + detectedCvCorners[3].x.toFloat() * scale, offsetY + detectedCvCorners[3].y.toFloat() * scale)
 
-                for (gy in mY until gh - mY) {
-                    val gyOffset = gy * gw
-                    for (gx in mX until gw - mX) {
-                        if (!mask[gyOffset + gx]) continue
+                val topW = Math.hypot((finalTR.x - finalTL.x).toDouble(), (finalTR.y - finalTL.y).toDouble())
+                val botW = Math.hypot((finalBR.x - finalBL.x).toDouble(), (finalBR.y - finalBL.y).toDouble())
+                val leftH = Math.hypot((finalBL.x - finalTL.x).toDouble(), (finalBL.y - finalTL.y).toDouble())
+                val rightH = Math.hypot((finalBR.x - finalTR.x).toDouble(), (finalBR.y - finalTR.y).toDouble())
+                val avgW = (topW + botW) / 2.0
+                val avgH = (leftH + rightH) / 2.0
 
-                        // Neighbor validation: filter lone noise specks
-                        var neighbors = 0
-                        if (gx > 0 && mask[gyOffset + gx - 1]) neighbors++
-                        if (gx < gw - 1 && mask[gyOffset + gx + 1]) neighbors++
-                        if (gy > 0 && mask[gyOffset - gw + gx]) neighbors++
-                        if (gy < gh - 1 && mask[gyOffset + gw + gx]) neighbors++
-                        if (neighbors < 2) continue
+                val isProperSize = avgW >= viewW * 0.20 && avgH >= viewH * 0.14
+                val isProperAspect = (avgW / avgH) in 0.30..3.0
+                val margin = dpToPx(10).toFloat()
+                val isFullyInFrame = finalTL.x >= margin && finalTL.y >= margin &&
+                                     finalTR.x <= viewW - margin && finalTR.y >= margin &&
+                                     finalBR.x <= viewW - margin && finalBR.y <= viewH - margin &&
+                                     finalBL.x >= margin && finalBL.y <= viewH - margin
 
-                        val distSq = (gx - cx).toDouble() * (gx - cx) + (gy - cy).toDouble() * (gy - cy)
+                val movement = if (isDocumentDetected) {
+                    Math.max(
+                        Math.max(Math.hypot((finalTL.x - smoothedCorners[0].x).toDouble(), (finalTL.y - smoothedCorners[0].y).toDouble()),
+                                 Math.hypot((finalTR.x - smoothedCorners[1].x).toDouble(), (finalTR.y - smoothedCorners[1].y).toDouble())),
+                        Math.max(Math.hypot((finalBR.x - smoothedCorners[2].x).toDouble(), (finalBR.y - smoothedCorners[2].y).toDouble()),
+                                 Math.hypot((finalBL.x - smoothedCorners[3].x).toDouble(), (finalBL.y - smoothedCorners[3].y).toDouble()))
+                    )
+                } else 999.0
 
-                        if (gx <= cx && gy <= cy) {
-                            if (distSq > maxDistTL) { maxDistTL = distSq; tlX = gx; tlY = gy }
-                        } else if (gx >= cx && gy <= cy) {
-                            if (distSq > maxDistTR) { maxDistTR = distSq; trX = gx; trY = gy }
-                        } else if (gx >= cx && gy >= cy) {
-                            if (distSq > maxDistBR) { maxDistBR = distSq; brX = gx; brY = gy }
-                        } else {
-                            if (distSq > maxDistBL) { maxDistBL = distSq; blX = gx; blY = gy }
-                        }
-                    }
+                val alpha = 0.40f
+                if (!isDocumentDetected) {
+                    smoothedCorners[0].x = finalTL.x; smoothedCorners[0].y = finalTL.y
+                    smoothedCorners[1].x = finalTR.x; smoothedCorners[1].y = finalTR.y
+                    smoothedCorners[2].x = finalBR.x; smoothedCorners[2].y = finalBR.y
+                    smoothedCorners[3].x = finalBL.x; smoothedCorners[3].y = finalBL.y
+                } else {
+                    smoothedCorners[0].x = smoothedCorners[0].x * (1 - alpha) + finalTL.x * alpha
+                    smoothedCorners[0].y = smoothedCorners[0].y * (1 - alpha) + finalTL.y * alpha
+                    smoothedCorners[1].x = smoothedCorners[1].x * (1 - alpha) + finalTR.x * alpha
+                    smoothedCorners[1].y = smoothedCorners[1].y * (1 - alpha) + finalTR.y * alpha
+                    smoothedCorners[2].x = smoothedCorners[2].x * (1 - alpha) + finalBR.x * alpha
+                    smoothedCorners[2].y = smoothedCorners[2].y * (1 - alpha) + finalBR.y * alpha
+                    smoothedCorners[3].x = smoothedCorners[3].x * (1 - alpha) + finalBL.x * alpha
+                    smoothedCorners[3].y = smoothedCorners[3].y * (1 - alpha) + finalBL.y * alpha
                 }
 
-                if (maxDistTL > 0 && maxDistTR > 0 && maxDistBR > 0 && maxDistBL > 0) {
-                    // 4. Mathematical mapping from Sensor Buffer to Screen Viewport with FILL_CENTER scaling
-                    val rot = imageProxy.imageInfo.rotationDegrees
-                    val rotW = if (rot == 90 || rot == 270) gh.toFloat() else gw.toFloat()
-                    val rotH = if (rot == 90 || rot == 270) gw.toFloat() else gh.toFloat()
+                isDocumentDetected = true
 
-                    val scale = Math.max(viewW / rotW, viewH / rotH)
-                    val scaledW = rotW * scale
-                    val scaledH = rotH * scale
-                    val offsetX = (viewW - scaledW) / 2f
-                    val offsetY = (viewH - scaledH) / 2f
+                runOnUiThread {
+                    frameGuideView.invalidate()
 
-                    fun toScreen(gx: Int, gy: Int): CornerPoint {
-                        val u: Float
-                        val v: Float
-                        when (rot) {
-                            90 -> {
-                                u = (gh - 1 - gy).toFloat() / gh
-                                v = gx.toFloat() / gw
+                    if (!isProperSize || !isProperAspect || !isFullyInFrame) {
+                        stableDetectionFrames = 0
+                        searchingDocPill.text = "Fit full document inside screen"
+                        searchingDocPill.visibility = View.VISIBLE
+                    } else if (movement > 9.0) {
+                        stableDetectionFrames = 0
+                        searchingDocPill.text = if (isAutoCaptureEnabled) "Hold device steady..." else "Document Detected • Tap Shutter"
+                        searchingDocPill.visibility = View.VISIBLE
+                    } else {
+                        stableDetectionFrames++
+                        if (isAutoCaptureEnabled) {
+                            if (stableDetectionFrames < 14) {
+                                searchingDocPill.text = "Hold Steady... 1s"
+                            } else if (stableDetectionFrames < 26) {
+                                searchingDocPill.text = "Ready! Capturing..."
+                            } else if (stableDetectionFrames >= 26 && !isCapturing && !isAutoCaptureTriggered) {
+                                isAutoCaptureTriggered = true
+                                takePhoto()
                             }
-                            270 -> {
-                                u = gy.toFloat() / gh
-                                v = (gw - 1 - gx).toFloat() / gw
-                            }
-                            else -> {
-                                u = gx.toFloat() / gw
-                                v = gy.toFloat() / gh
-                            }
-                        }
-                        return CornerPoint(offsetX + u * scaledW, offsetY + v * scaledH)
-                    }
-
-                    val p1 = toScreen(tlX, tlY)
-                    val p2 = toScreen(trX, trY)
-                    val p3 = toScreen(brX, brY)
-                    val p4 = toScreen(blX, blY)
-
-                    // Order points mathematically: Top-Left, Top-Right, Bottom-Right, Bottom-Left
-                    val pts = arrayOf(p1, p2, p3, p4)
-                    val midY = (pts.sumOf { it.y.toDouble() } / 4.0).toFloat()
-                    val topPts = pts.filter { it.y <= midY }.sortedBy { it.x }
-                    val botPts = pts.filter { it.y > midY }.sortedBy { it.x }
-
-                    if (topPts.size >= 2 && botPts.size >= 2) {
-                        val cTL = topPts[0]
-                        val cTR = topPts[1]
-                        val cBL = botPts[0]
-                        val cBR = botPts[1]
-
-                        // Aspect ratio & dimensions validation
-                        val topW = Math.hypot((cTR.x - cTL.x).toDouble(), (cTR.y - cTL.y).toDouble())
-                        val botW = Math.hypot((cBR.x - cBL.x).toDouble(), (cBR.y - cBL.y).toDouble())
-                        val leftH = Math.hypot((cBL.x - cTL.x).toDouble(), (cBL.y - cTL.y).toDouble())
-                        val rightH = Math.hypot((cBR.x - cTR.x).toDouble(), (cBR.y - cTR.y).toDouble())
-                        val avgW = (topW + botW) / 2.0
-                        val avgH = (leftH + rightH) / 2.0
-
-                        val isProperSize = avgW >= viewW * 0.28 && avgH >= viewH * 0.22
-                        val isProperAspect = (avgW / avgH) in 0.38..2.4
-                        val margin = dpToPx(8).toFloat()
-                        val isFullyInFrame = cTL.x >= margin && cTL.y >= margin &&
-                                             cTR.x <= viewW - margin && cTR.y >= margin &&
-                                             cBR.x <= viewW - margin && cBR.y <= viewH - margin &&
-                                             cBL.x >= margin && cBL.y <= viewH - margin
-
-                        val movement = if (isDocumentDetected) {
-                            Math.max(
-                                Math.max(Math.hypot((cTL.x - smoothedCorners[0].x).toDouble(), (cTL.y - smoothedCorners[0].y).toDouble()),
-                                         Math.hypot((cTR.x - smoothedCorners[1].x).toDouble(), (cTR.y - smoothedCorners[1].y).toDouble())),
-                                Math.max(Math.hypot((cBR.x - smoothedCorners[2].x).toDouble(), (cBR.y - smoothedCorners[2].y).toDouble()),
-                                         Math.hypot((cBL.x - smoothedCorners[3].x).toDouble(), (cBL.y - smoothedCorners[3].y).toDouble()))
-                            )
-                        } else 999.0
-
-                        // Smooth interpolation
-                        val alpha = 0.35f
-                        if (!isDocumentDetected) {
-                            smoothedCorners[0].x = cTL.x; smoothedCorners[0].y = cTL.y
-                            smoothedCorners[1].x = cTR.x; smoothedCorners[1].y = cTR.y
-                            smoothedCorners[2].x = cBR.x; smoothedCorners[2].y = cBR.y
-                            smoothedCorners[3].x = cBL.x; smoothedCorners[3].y = cBL.y
+                            searchingDocPill.visibility = View.VISIBLE
                         } else {
-                            smoothedCorners[0].x = smoothedCorners[0].x * (1 - alpha) + cTL.x * alpha
-                            smoothedCorners[0].y = smoothedCorners[0].y * (1 - alpha) + cTL.y * alpha
-                            smoothedCorners[1].x = smoothedCorners[1].x * (1 - alpha) + cTR.x * alpha
-                            smoothedCorners[1].y = smoothedCorners[1].y * (1 - alpha) + cTR.y * alpha
-                            smoothedCorners[2].x = smoothedCorners[2].x * (1 - alpha) + cBR.x * alpha
-                            smoothedCorners[2].y = smoothedCorners[2].y * (1 - alpha) + cBR.y * alpha
-                            smoothedCorners[3].x = smoothedCorners[3].x * (1 - alpha) + cBL.x * alpha
-                            smoothedCorners[3].y = smoothedCorners[3].y * (1 - alpha) + cBL.y * alpha
-                        }
-
-                        isDocumentDetected = true
-
-                        runOnUiThread {
-                            frameGuideView.invalidate()
-
-                            if (!isProperSize || !isProperAspect || !isFullyInFrame) {
-                                stableDetectionFrames = 0
-                                searchingDocPill.text = "Fit full document inside screen"
-                                searchingDocPill.visibility = View.VISIBLE
-                            } else if (movement > 9.0) {
-                                stableDetectionFrames = 0
-                                searchingDocPill.text = if (isAutoCaptureEnabled) "Hold device steady..." else "Document Detected • Tap Shutter"
-                                searchingDocPill.visibility = View.VISIBLE
-                            } else {
-                                stableDetectionFrames++
-                                if (isAutoCaptureEnabled) {
-                                    if (stableDetectionFrames < 14) {
-                                        searchingDocPill.text = "Hold Steady... 1s"
-                                    } else if (stableDetectionFrames < 28) {
-                                        searchingDocPill.text = "Ready! Capturing..."
-                                    } else if (stableDetectionFrames >= 28 && !isCapturing && !isAutoCaptureTriggered) {
-                                        isAutoCaptureTriggered = true
-                                        takePhoto()
-                                    }
-                                    searchingDocPill.visibility = View.VISIBLE
-                                } else {
-                                    searchingDocPill.text = "Page Ready • Tap Shutter Button"
-                                    searchingDocPill.visibility = View.VISIBLE
-                                }
-                            }
+                            searchingDocPill.text = "Page Ready • Tap Shutter Button"
+                            searchingDocPill.visibility = View.VISIBLE
                         }
                     }
                 }
@@ -1691,7 +1614,7 @@ class DocumentScannerActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // HIGH-RES PHOTO CORNER DETECTION & PERSPECTIVE WARP
+    // OPENCV HIGH-RES PHOTO CORNER DETECTION & PERSPECTIVE WARP
     // =========================================================================
     private fun cropAndEnhancePhoto(originalFile: File): File {
         return try {
@@ -1713,42 +1636,55 @@ class DocumentScannerActivity : AppCompatActivity() {
                 bmp
             }
 
-            val bw = baseBmp.width.toFloat()
-            val bh = baseBmp.height.toFloat()
+            // Convert to OpenCV Mat for high-res edge detection and perspective warping
+            val highResMat = Mat()
+            Utils.bitmapToMat(baseBmp, highResMat)
+            val grayMat = Mat()
+            Imgproc.cvtColor(highResMat, grayMat, Imgproc.COLOR_RGBA2GRAY)
 
-            // Detect document corners directly on the high-res photo!
-            val detectedCorners = detectCornersOnBitmap(baseBmp)
+            val detectedCorners = detectDocumentCornersWithOpenCV(grayMat)
+            grayMat.release()
 
             val croppedBmp: Bitmap
-            if (detectedCorners != null) {
+            if (detectedCorners != null && detectedCorners.size == 4) {
                 val pTL = detectedCorners[0]
                 val pTR = detectedCorners[1]
                 val pBR = detectedCorners[2]
                 val pBL = detectedCorners[3]
 
-                val topW = Math.hypot((pTR.x - pTL.x).toDouble(), (pTR.y - pTL.y).toDouble()).toFloat()
-                val botW = Math.hypot((pBR.x - pBL.x).toDouble(), (pBR.y - pBL.y).toDouble()).toFloat()
-                val targetW = Math.max(topW, botW).coerceAtLeast(300f)
+                val widthA = Math.hypot(pBR.x - pBL.x, pBR.y - pBL.y)
+                val widthB = Math.hypot(pTR.x - pTL.x, pTR.y - pTL.y)
+                val targetW = Math.max(widthA, widthB).coerceAtLeast(300.0)
 
-                val leftH = Math.hypot((pBL.x - pTL.x).toDouble(), (pBL.y - pTL.y).toDouble()).toFloat()
-                val rightH = Math.hypot((pBR.x - pTR.x).toDouble(), (pBR.y - pTR.y).toDouble()).toFloat()
-                val targetH = Math.max(leftH, rightH).coerceAtLeast(300f)
+                val heightA = Math.hypot(pTR.x - pBR.x, pTR.y - pBR.y)
+                val heightB = Math.hypot(pTL.x - pBL.x, pTL.y - pBL.y)
+                val targetH = Math.max(heightA, heightB).coerceAtLeast(300.0)
 
-                val srcPts = floatArrayOf(pTL.x, pTL.y, pTR.x, pTR.y, pBR.x, pBR.y, pBL.x, pBL.y)
-                val dstPts = floatArrayOf(0f, 0f, targetW, 0f, targetW, targetH, 0f, targetH)
+                val srcMat = MatOfPoint2f(pTL, pTR, pBR, pBL)
+                val dstMat = MatOfPoint2f(
+                    CvPoint(0.0, 0.0),
+                    CvPoint(targetW - 1.0, 0.0),
+                    CvPoint(targetW - 1.0, targetH - 1.0),
+                    CvPoint(0.0, targetH - 1.0)
+                )
 
-                val warp = Matrix()
-                if (warp.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) {
-                    val result = Bitmap.createBitmap(targetW.toInt(), targetH.toInt(), Bitmap.Config.ARGB_8888)
-                    Canvas(result).drawBitmap(baseBmp, warp, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
-                    baseBmp.recycle()
-                    croppedBmp = result
-                } else {
-                    croppedBmp = baseBmp
-                }
+                val perspectiveMatrix = Imgproc.getPerspectiveTransform(srcMat, dstMat)
+                val warpedMat = Mat()
+                Imgproc.warpPerspective(highResMat, warpedMat, perspectiveMatrix, CvSize(targetW, targetH))
+
+                val result = Bitmap.createBitmap(targetW.toInt(), targetH.toInt(), Bitmap.Config.ARGB_8888)
+                Utils.matToBitmap(warpedMat, result)
+
+                warpedMat.release()
+                perspectiveMatrix.release()
+                srcMat.release()
+                dstMat.release()
+                baseBmp.recycle()
+                croppedBmp = result
             } else {
                 croppedBmp = baseBmp
             }
+            highResMat.release()
 
             // Save cropped image
             val croppedFile = File(cacheDir, "scan_crop_${System.currentTimeMillis()}.jpg")
@@ -1763,109 +1699,230 @@ class DocumentScannerActivity : AppCompatActivity() {
         }
     }
 
-    private fun detectCornersOnBitmap(src: Bitmap): Array<PointF>? {
+    private fun detectDocumentCornersWithOpenCV(grayMat: Mat): Array<CvPoint>? {
         return try {
-            val sampleW = 200
-            val sampleH = 260
-            val scaled = Bitmap.createScaledBitmap(src, sampleW, sampleH, true)
+            val origW = grayMat.cols().toDouble()
+            val origH = grayMat.rows().toDouble()
+            if (origW < 50.0 || origH < 50.0) return null
 
-            val luma = IntArray(sampleW * sampleH)
-            for (y in 0 until sampleH) {
-                for (x in 0 until sampleW) {
-                    val p = scaled.getPixel(x, y)
-                    val r = (p shr 16) and 0xFF
-                    val g = (p shr 8) and 0xFF
-                    val b = p and 0xFF
-                    luma[y * sampleW + x] = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
-                }
-            }
-            scaled.recycle()
+            val targetW = 400.0
+            val scale = targetW / origW
+            val targetH = origH * scale
+            val smallGray = Mat()
+            Imgproc.resize(grayMat, smallGray, CvSize(targetW, targetH), 0.0, 0.0, Imgproc.INTER_AREA)
 
-            // 2D integral image
-            val integral = LongArray((sampleW + 1) * (sampleH + 1))
-            for (y in 0 until sampleH) {
-                var rowSum = 0L
-                for (x in 0 until sampleW) {
-                    rowSum += luma[y * sampleW + x]
-                    integral[(y + 1) * (sampleW + 1) + (x + 1)] = integral[y * (sampleW + 1) + (x + 1)] + rowSum
-                }
-            }
+            val blurred = Mat()
+            Imgproc.GaussianBlur(smallGray, blurred, CvSize(5.0, 5.0), 0.0)
 
-            val r = 16
-            fun getMean(x: Int, y: Int): Int {
-                val x1 = (x - r).coerceAtLeast(0)
-                val y1 = (y - r).coerceAtLeast(0)
-                val x2 = (x + r).coerceAtMost(sampleW - 1)
-                val y2 = (y + r).coerceAtMost(sampleH - 1)
-                val cnt = (x2 - x1 + 1) * (y2 - y1 + 1)
-                val sum = integral[(y2 + 1) * (sampleW + 1) + (x2 + 1)] -
-                          integral[y1 * (sampleW + 1) + (x2 + 1)] -
-                          integral[(y2 + 1) * (sampleW + 1) + x1] +
-                          integral[y1 * (sampleW + 1) + x1]
-                return (sum / cnt).toInt()
-            }
+            // 1. Canny edge detection
+            val edges = Mat()
+            Imgproc.Canny(blurred, edges, 40.0, 120.0)
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, CvSize(3.0, 3.0))
+            Imgproc.dilate(edges, edges, kernel)
 
-            val mask = BooleanArray(sampleW * sampleH)
-            var count = 0
-            var sumX = 0L
-            var sumY = 0L
+            val totalArea = targetW * targetH
 
-            for (y in 8 until sampleH - 8) {
-                val yOff = y * sampleW
-                for (x in 8 until sampleW - 8) {
-                    val idx = yOff + x
-                    val v = luma[idx]
-                    val avg = getMean(x, y)
-                    if (v > avg + 7) {
-                        mask[idx] = true
-                        count++
-                        sumX += x
-                        sumY += y
+            fun findBestPolygon(edgeOrThreshMat: Mat): MatOfPoint2f? {
+                val contours = ArrayList<MatOfPoint>()
+                val hierarchy = Mat()
+                Imgproc.findContours(edgeOrThreshMat, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+                hierarchy.release()
+
+                var candidateQuad: MatOfPoint2f? = null
+                var curMaxArea = 0.0
+
+                for (c in contours) {
+                    val area = Imgproc.contourArea(c)
+                    if (area < totalArea * 0.08 || area > totalArea * 0.98) {
+                        c.release()
+                        continue
                     }
-                }
-            }
+                    val c2f = MatOfPoint2f(*c.toArray())
+                    val peri = Imgproc.arcLength(c2f, true)
 
-            if (count < (sampleW * sampleH * 0.15)) return null
-
-            val cx = (sumX / count).toInt()
-            val cy = (sumY / count).toInt()
-
-            var maxTL = -1.0; var tlX = 0; var tlY = 0
-            var maxTR = -1.0; var trX = 0; var trY = 0
-            var maxBR = -1.0; var brX = 0; var brY = 0
-            var maxBL = -1.0; var blX = 0; var blY = 0
-
-            for (y in 8 until sampleH - 8) {
-                val yOff = y * sampleW
-                for (x in 8 until sampleW - 8) {
-                    if (!mask[yOff + x]) continue
-                    val dist = (x - cx).toDouble() * (x - cx) + (y - cy).toDouble() * (y - cy)
-                    if (x <= cx && y <= cy) {
-                        if (dist > maxTL) { maxTL = dist; tlX = x; tlY = y }
-                    } else if (x >= cx && y <= cy) {
-                        if (dist > maxTR) { maxTR = dist; trX = x; trY = y }
-                    } else if (x >= cx && y >= cy) {
-                        if (dist > maxBR) { maxBR = dist; brX = x; brY = y }
-                    } else {
-                        if (dist > maxBL) { maxBL = dist; blX = x; blY = y }
+                    var quadFound: MatOfPoint2f? = null
+                    for (epsRatio in doubleArrayOf(0.015, 0.02, 0.03, 0.04, 0.05)) {
+                        val approx = MatOfPoint2f()
+                        Imgproc.approxPolyDP(c2f, approx, epsRatio * peri, true)
+                        if (approx.total() == 4L) {
+                            val mop = MatOfPoint(*approx.toArray())
+                            if (Imgproc.isContourConvex(mop)) {
+                                quadFound = approx
+                                mop.release()
+                                break
+                            }
+                            mop.release()
+                        }
+                        approx.release()
                     }
+
+                    if (quadFound != null && area > curMaxArea) {
+                        candidateQuad?.release()
+                        candidateQuad = quadFound
+                        curMaxArea = area
+                    }
+                    c2f.release()
+                    c.release()
                 }
+                return candidateQuad
             }
 
-            if (maxTL <= 0 || maxTR <= 0 || maxBR <= 0 || maxBL <= 0) return null
+            var bestQuad = findBestPolygon(edges)
+            edges.release()
 
-            val scaleX = src.width.toFloat() / sampleW
-            val scaleY = src.height.toFloat() / sampleH
+            // 2. Fallback to Otsu threshold if Canny has broken lines
+            if (bestQuad == null) {
+                val thresh = Mat()
+                Imgproc.threshold(blurred, thresh, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
+                val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, CvSize(7.0, 7.0))
+                val morphed = Mat()
+                Imgproc.morphologyEx(thresh, morphed, Imgproc.MORPH_CLOSE, closeKernel)
+                bestQuad = findBestPolygon(morphed)
+                thresh.release()
+                closeKernel.release()
+                morphed.release()
+            }
 
-            val pTL = PointF(tlX * scaleX, tlY * scaleY)
-            val pTR = PointF(trX * scaleX, trY * scaleY)
-            val pBR = PointF(brX * scaleX, brY * scaleY)
-            val pBL = PointF(blX * scaleX, blY * scaleY)
+            blurred.release()
+            smallGray.release()
+            kernel.release()
 
-            arrayOf(pTL, pTR, pBR, pBL)
+            if (bestQuad == null) return null
+
+            val pts = bestQuad.toArray()
+            bestQuad.release()
+            if (pts.size != 4) return null
+
+            val unscaled = Array(4) { i ->
+                CvPoint(pts[i].x / scale, pts[i].y / scale)
+            }
+
+            orderCvPoints(unscaled)
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun orderCvPoints(pts: Array<CvPoint>): Array<CvPoint> {
+        if (pts.size != 4) return pts
+        var cx = 0.0
+        var cy = 0.0
+        for (p in pts) {
+            cx += p.x
+            cy += p.y
+        }
+        cx /= 4.0
+        cy /= 4.0
+
+        val sortedClockwise = pts.sortedBy { Math.atan2(it.y - cy, it.x - cx) }
+
+        var tlIdx = 0
+        var minSum = Double.MAX_VALUE
+        for (i in 0 until 4) {
+            val sum = sortedClockwise[i].x + sortedClockwise[i].y
+            if (sum < minSum) {
+                minSum = sum
+                tlIdx = i
+            }
+        }
+
+        return Array(4) { i ->
+            sortedClockwise[(tlIdx + i) % 4]
+        }
+    }
+
+    private fun showQrResultDialog(content: String) {
+        if (isFinishing || isDestroyed) return
+        try {
+            val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator?.vibrate(VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(70)
+            }
+        } catch (_: Exception) {}
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("QR Code Detected")
+            .setMessage(content)
+            .setPositiveButton("Copy Text") { dialog, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QR Code", content))
+                Toast.makeText(this, "Copied to clipboard!", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+                isQrResultDialogShowing = false
+            }
+            .setNegativeButton("Scan Again") { dialog, _ ->
+                dialog.dismiss()
+                isQrResultDialogShowing = false
+            }
+
+        if (content.startsWith("http://") || content.startsWith("https://")) {
+            builder.setNeutralButton("Open Link") { dialog, _ ->
+                dialog.dismiss()
+                isQrResultDialogShowing = false
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(content)))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Cannot open URL: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        val dialog = builder.create()
+        dialog.setOnDismissListener { isQrResultDialogShowing = false }
+        dialog.show()
+    }
+
+    private fun extractTextAndShowDialog(photoFile: File) {
+        val bmp = BitmapFactory.decodeFile(photoFile.absolutePath) ?: return
+        val image = InputImage.fromBitmap(bmp, 0)
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        recognizer.process(image)
+            .addOnSuccessListener { visionText ->
+                val text = visionText.text
+                if (text.isNullOrBlank()) {
+                    Toast.makeText(this, "No readable text detected in photo", Toast.LENGTH_LONG).show()
+                    showReviewScreen()
+                } else {
+                    showExtractedTextDialog(text)
+                }
+            }
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "OCR failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                showReviewScreen()
+            }
+    }
+
+    private fun showExtractedTextDialog(text: String) {
+        if (isFinishing || isDestroyed) return
+        val scrollView = ScrollView(this).apply {
+            setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
+        }
+        val textView = TextView(this).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.WHITE)
+            setTextIsSelectable(true)
+        }
+        scrollView.addView(textView)
+
+        AlertDialog.Builder(this)
+            .setTitle("Extracted Text (OCR)")
+            .setView(scrollView)
+            .setPositiveButton("Copy Text") { dialog, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Extracted Text", text))
+                Toast.makeText(this, "Text copied to clipboard!", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+                showReviewScreen()
+            }
+            .setNegativeButton("Done") { dialog, _ ->
+                dialog.dismiss()
+                showReviewScreen()
+            }
+            .show()
     }
 
     private fun takePhoto() {
@@ -1904,6 +1961,8 @@ class DocumentScannerActivity : AppCompatActivity() {
                                     onThumbOrProceedClicked()
                                 }
                             }
+                        } else if (scanMode == "totext") {
+                            extractTextAndShowDialog(processedFile)
                         }
                     }
                 }
